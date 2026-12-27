@@ -41,10 +41,10 @@ import sys
 from pathlib import Path
 
 
-def coverage(rows, first):
+def coverage(rows, first, prefix_end=None):
     # Prefix launches can cover the displayed rows. Only their furthest
     # end matters, even when the immediately preceding launch was shorter.
-    end = rows[0][0]
+    end = rows[0][0] if prefix_end is None else prefix_end
     for i, r in enumerate(rows):
         start, stop = r[0], r[1]
         # Keep the original arithmetic on malformed SQLite values so
@@ -53,6 +53,32 @@ def coverage(rows, first):
             yield i, max(0, start - end), max(0, stop - max(start, end))
         if stop > end:
             end = stop
+
+
+class SequenceWindow:
+    """Select two context rows and the requested sequence around the middle match."""
+
+    def __init__(self, name, count, matches):
+        self.name = name
+        self.skip = matches // 2
+        self.count = count
+        self.context = collections.deque()
+        self.prefix_end = self.index = None
+
+    def keep(self, row, rows):
+        if self.index is None:
+            if row[2] == self.name:
+                self.skip -= 1
+            if self.skip >= 0:
+                if len(self.context) == 2:
+                    end = self.context.popleft()[1]
+                    if self.prefix_end is None or end > self.prefix_end:
+                        self.prefix_end = end
+                self.context.append(row[:6])
+                return False
+            self.index = len(self.context)
+            rows.extend(self.context)
+        return len(rows) < self.index + self.count
 
 
 class JointCoverage:
@@ -91,7 +117,7 @@ class JointCoverage:
         return [sum(tail, prefix) for tail, prefix in zip(self.tail, self.prefix)]
 
 
-def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None):
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None, sequence=None):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     short_names = {}
@@ -128,7 +154,14 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     bad_source = i
                     break
         missing = missing or row[2] is None
-        if select_fold:
+        if sequence is not None:
+            # On malformed timestamps, replay the original validation and
+            # arithmetic in order, including errors outside the display.
+            if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop < start:
+                return None
+            if not sequence.keep(row, rows):
+                continue
+        elif select_fold:
             # Only discard intervals already known to have valid durations.
             # On malformed times, retain the suffix and finish decoding first.
             try:
@@ -258,28 +291,59 @@ db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
 columns = {r[1].lower() for r in db.execute("pragma table_info(CUPTI_ACTIVITY_KIND_KERNEL)")}
 sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
-cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
-                    "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
+sql = ("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
+       "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ")
 joint = JointCoverage(*args.joint) if args.joint else None
 top_window = not args.seq
+sequence = None
+n = count_error = None
+if args.seq:
+    if len(args.seq) == 1:
+        n = 30
+    elif len(args.seq) == 2 and args.seq[1].isdecimal():
+        try:
+            n = int(args.seq[1])
+        except ValueError as exc:
+            count_error = exc  # Validate the trace before reporting an invalid count.
 try:
+    if n and args.last_from is None:
+        # Count and display from one snapshot. The marker view selects its
+        # suffix during the ordered scan, so it keeps its existing path.
+        db.execute("begin")
+        where = "and " if args.window_ns else "where "
+        # Unary + drops column affinity. Match Python's case-sensitive
+        # text comparison even for numeric names or NOCASE schemas.
+        count_sql = "select count(*)" + query + where + "+s.value collate binary = ?"
+        try:
+            matches, = db.execute(count_sql, (*limits[2:], args.seq[0])).fetchone()
+        except UnicodeEncodeError:
+            matches = 0  # An undecodable argv byte cannot match a decoded SQLite name.
+        sequence = SequenceWindow(args.seq[0], n, matches)
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
-    rows, gap, markers, totals = read_intervals(
-        cursor, sources, select_fold, last_from=args.last_from,
-        top_window=top_window, joint=joint)
+    result = read_intervals(db.execute(sql, limits), sources, select_fold, last_from=args.last_from,
+                            top_window=top_window, joint=joint, sequence=sequence)
+    if result is None:
+        sequence = None
+        result = read_intervals(db.execute(sql, limits), sources, False, top_window=False)
+    rows, gap, markers, totals = result
 finally:
     db.close()
 if args.seq:
-    if len(args.seq) > 2 or (len(args.seq) == 2 and (not args.seq[1].isdecimal() or int(args.seq[1]) < 1)):
+    if count_error:
+        raise count_error
+    if not n:
         parser.error("expected --seq NAME [COUNT]")
-    name, n = args.seq[0], int(args.seq[1]) if len(args.seq) == 2 else 30
-    idx = [i for i, r in enumerate(rows) if r[2] == name]
-    if not idx:
+    name = args.seq[0]
+    if sequence is None:
+        idx = [i for i, r in enumerate(rows) if r[2] == name]
+        i = idx[len(idx) // 2] if idx else None
+    else:
+        i = sequence.index
+    if i is None:
         sys.exit("no kernel named " + name)
-    i = idx[len(idx) // 2]
     first = max(0, i - 2)
     t0 = rows[first][0]
-    for j, _, added in coverage(rows, first):
+    for j, _, added in coverage(rows, first, sequence.prefix_end if sequence else None):
         if j >= i + n:
             break
         r = rows[j]

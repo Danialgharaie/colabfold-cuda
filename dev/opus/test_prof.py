@@ -9,12 +9,13 @@ from pathlib import Path
 
 
 class ProfileTest(unittest.TestCase):
-    def profile(self, intervals, *args, devices=None, processes=None, ns_per_unit=1000000):
+    def profile(self, intervals, *args, devices=None, processes=None, ns_per_unit=1000000, nocase=False):
         script = Path(__file__).with_name("prof.py")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.sqlite"
             db = sqlite3.connect(path)
-            db.execute("create table StringIds(id, value)")
+            collation = " collate nocase" if nocase else ""
+            db.execute(f"create table StringIds(id, value{collation})")
             db.execute("create table CUPTI_ACTIVITY_KIND_KERNEL(start, end, shortName, gridX, gridY, gridZ)")
             for i, (a, b, name) in enumerate(intervals):
                 if name is not None:
@@ -377,6 +378,34 @@ class ProfileTest(unittest.TestCase):
                          [("0.0", "k1051"), ("0.0", "k1052"),
                           ("3000.0", "target"), ("2000.0", "target")])
         self.assertTrue(all(line.endswith("(1, 1, 1)") for line in out.splitlines()))
+
+    def test_sequence_window_counts_only_clipped_matches(self):
+        rows = [(0, 1, "K"), (2, 3, "K"), (3, 20, "outer"), (5, 6, "K"),
+                (7, 8, "x"), (8, 9, "y"), (9, 21, "K"), (21, 22, "K"), (22, 23, "K")]
+        out = self.profile(rows, "--seq", "K", "1", "--window-ns", "4000000", "22000000")
+        self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),
+                         [("0.0", "x"), ("0.0", "y"), ("1000.0", "K")])
+
+    def test_sequence_exact_name_count(self):
+        # SQL must count the same exact matches as the Python display pass.
+        rows = [(0, 1, "k"), (1, 2, "k"), (2, 3, "K"), (3, 4, "k")]
+        out = self.profile(rows, "--seq", "K", "1", nocase=True)
+        self.assertEqual(re.findall(r"\+\s*[0-9.]+\s+(\w+)", out), ["k", "k", "K"])
+
+    def test_sequence_even_count_and_ties(self):
+        rows = [(0, 1, "K"), (1, 2, "K"), (2, 3, "K"), (2, 6, "long"), (7, 8, "K")]
+        out = self.profile(rows, "--seq", "K", "1")
+        self.assertEqual(re.findall(r"\+\s*([0-9.]+)\s+(\w+)", out),
+                         [("1000.0", "K"), ("4000.0", "long"), ("0.0", "K")])
+
+    def test_sequence_validates_hidden_tail(self):
+        for tail, devices, message in [((7, 8, "away"), [0, 0, 1], "deviceId"),
+                                       ((7, 8, None), None, "shortName"),
+                                       ((8, 7, "away"), None, "kernel end precedes start")]:
+            with self.subTest(tail=tail):
+                with self.assertRaises(subprocess.CalledProcessError) as err:
+                    self.profile([(1, 2, "K"), (3, 4, "x"), tail], "--seq", "K", "1", devices=devices)
+                self.assertIn(message, err.exception.output)
 
     def test_sequence_checks_sources_before_marker(self):
         rows = [(1, 10, "old"), (5, 7, "mark"), (6, 9, "target")]

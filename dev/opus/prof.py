@@ -54,6 +54,9 @@ class JointCoverage:
 
     def __init__(self, a, b):
         self.groups = {a: (0, 2), b: (1, 2)}
+        self.clear()
+
+    def clear(self):
         self.ends = [None] * 3
         self.prefix = [0] * 3
         self.tail = [[], [], []]
@@ -88,6 +91,17 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
     first = None
     if top_window:
         agg, cnt = collections.Counter(), {}
+
+    def add(r):
+        nonlocal end
+        nm = r[2]
+        agg[nm] = agg.get(nm, 0) + (r[1] - r[0])
+        cnt[nm] = cnt.get(nm, 0) + 1
+        if joint:
+            joint.add(r)
+        if r[1] > end:
+            end = r[1]
+
     gap = 0
     markers = 0
     missing = False
@@ -111,11 +125,24 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
             try:
                 if stop < start:
                     select_fold = False
+                    top_window = False
                 elif last_from is not None:
+                    # A marker may sort behind longer launches at the same
+                    # timestamp. Commit a start group only once it is complete.
+                    if top_window and rows and rows[0][0] != start:
+                        if markers:
+                            for tied in rows:
+                                add(tied)
+                        rows.clear()
                     if row[2] == last_from:
                         markers += 1
-                        # Longer launches starting at the same instant sort first.
-                        if rows and rows[0][0] != start:
+                        if top_window:
+                            first_start, end = (rows[0] if rows else row)[:2]
+                            agg.clear()
+                            cnt.clear()
+                            if joint:
+                                joint.clear()
+                        elif rows and rows[0][0] != start:
                             keep = len(rows)
                             while keep and rows[keep - 1][0] == start:
                                 keep -= 1
@@ -130,19 +157,14 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
             except TypeError as exc:
                 deferred = exc
                 select_fold = False
+                top_window = False
         elif top_window:
             # No gap can discard a window prefix. Keep the suffix on malformed
             # times so decoding and source/name checks still take precedence.
             if not isinstance(start, (int, float)) or not isinstance(stop, (int, float)) or stop < start:
                 top_window = False
             else:
-                nm = row[2]
-                agg[nm] = agg.get(nm, 0) + (stop - start)
-                cnt[nm] = cnt.get(nm, 0) + 1
-                if joint:
-                    joint.add(row)
-                if stop > end:
-                    end = stop
+                add(row)
                 continue
         rows.append(row)
     if first is None:
@@ -159,6 +181,10 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         raise deferred
     if last_from is not None and not markers:
         sys.exit("no kernel named " + last_from)
+    if top_window and last_from is not None:
+        for tied in rows:
+            add(tied)
+        rows.clear()
     return rows, gap, markers, (first_start, end, agg, cnt) if top_window else None
 
 
@@ -191,12 +217,13 @@ sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
-joint = JointCoverage(*args.joint) if args.joint and args.window_ns else None
+top_window = not args.seq and (args.window_ns is not None or args.last_from is not None)
+joint = JointCoverage(*args.joint) if args.joint and top_window else None
 try:
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     rows, gap, markers, totals = read_intervals(
         cursor, sources, select_fold, last_from=args.last_from,
-        top_window=bool(args.window_ns) and not args.seq, joint=joint)
+        top_window=top_window, joint=joint)
 finally:
     db.close()
 if args.seq:
@@ -222,7 +249,7 @@ fold = rows
 if args.window_ns:
     label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
 elif args.last_from is not None:
-    label, reason = "last fold", f"last of {markers} {args.last_from!r} launches at {fold[0][0]} ns"
+    label, reason = "last fold", f"last of {markers} {args.last_from!r} launches at {totals[0]} ns"
 else:
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 if totals is None:

@@ -146,6 +146,30 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("A='A' x 1, B='mark' x 2", out)
         self.assertIn("overlap=5 union=6", out)
 
+    def test_last_from_resets_joint_coverage(self):
+        # The first A covers the entire second call. Its end, fractional
+        # contributions and the prefix-only name must all be forgotten.
+        rows = [(0, 1, "mark"), (1.25, 100.5, "A"), (2, 30, "B"), (3, 4, "prefixOnly"),
+                (10, 19, "B"), (10, 15, "mark"), (10, 12, "mark"),
+                (11, 14, "A"), (18, 24, "A"), (18, 20, "B")]
+        args = ("--last-from", "mark")
+        out = self.profile(rows, *args)
+        self.assertIn("span 14.0 ms, kernel sum 27.0 ms", out)
+        self.assertNotIn("prefixOnly", out)
+        out = self.profile(rows, *args, "--joint", "A", "B")
+        self.assertIn("last of 3 'mark' launches at 10000000 ns", out)
+        self.assertIn("A='A' x 2, B='B' x 2", out)
+        self.assertIn("overlap=5000000 union=14000000", out)
+
+    def test_last_from_marker_in_final_start_group(self):
+        rows = [(1, 8, "mark"), (2, 50, "A"), (8, 20, "B"), (8, 12, "mark")]
+        out = self.profile(rows, "--last-from", "mark", "--joint", "B", "mark")
+        self.assertIn("kernel range [8000000, 20000000) ns", out)
+        self.assertIn("overlap=4000000 union=12000000", out)
+        with self.assertRaises(subprocess.CalledProcessError) as cm:
+            self.profile(rows, "--last-from", "mark", "--joint", "A", "B")
+        self.assertIn("no kernel named A in last fold", cm.exception.output)
+
     def test_last_from_validates_prefix(self):
         for prefix, kwargs, message in [
             ((0, 1, "A"), {"processes": [7, 8]}, "globalPid"),

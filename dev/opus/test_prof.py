@@ -114,6 +114,52 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("kernel range [22000000, 25000000) ns, A='A' x 1, B='B' x 1", out)
         self.assertIn("overlap=1000000 union=3000000", out)
 
+    def test_last_from(self):
+        # The largest idle gap is before the cold call. A crossing launch
+        # belongs to that call, but both launches tied with the marker count.
+        rows = [(0, 1, "init"), (20, 21, "start"), (21, 27, "cold"),
+                (25, 26, "start"), (25, 28, "A"), (27, 29, "B"), (30, 31, "start2")]
+        out = self.profile(rows, "--last-from", "start")
+        self.assertIn("last of 2 'start' launches at 25000000 ns", out)
+        self.assertIn("span 6.0 ms, kernel sum 7.0 ms", out)
+        self.assertNotIn("cold", out)
+        out = self.profile(rows, "--joint", "A", "B", "--last-from", "start")
+        self.assertIn("overlap=1000000 union=4000000", out)
+        out = self.profile(rows, "--last-from", "start", "--seq", "B", "1")
+        self.assertNotIn("cold", out)
+        self.assertEqual([line.split("(", 1)[0].split()[-1] for line in out.splitlines()],
+                         ["A", "start", "B"])
+
+    def test_last_from_tied_markers(self):
+        t = (1 << 53) + 1
+        rows = [(t - 1, t + 9, "early"), (t, t + 6, "A"),
+                (t, t + 5, "mark"), (t, t + 4, "mark"), (t + 90, t + 93, "B")]
+        out = self.profile(rows, "--last-from", "mark", "--joint", "A", "mark", ns_per_unit=1)
+        self.assertIn(f"last of 2 'mark' launches at {t} ns", out)
+        self.assertIn("A='A' x 1, B='mark' x 2", out)
+        self.assertIn("overlap=5 union=6", out)
+
+    def test_last_from_validates_prefix(self):
+        for prefix, kwargs, message in [
+            ((0, 1, "A"), {"processes": [7, 8]}, "globalPid"),
+            ((0, 1, "A"), {"devices": [None, 0]}, "deviceId"),
+            ((0, 1, None), {}, "shortName"),
+            ((1, 0, "A"), {}, "end precedes start"),
+        ]:
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.profile([prefix, (2, 3, "mark")], "--last-from", "mark", **kwargs)
+            self.assertIn(message, cm.exception.output)
+
+    def test_last_from_invalid(self):
+        rows = [(1, 2, "start")]
+        for args, message in [
+            (["--last-from", "star"], "no kernel named star"),
+            (["--last-from", "start", "--window-ns", "0", "9"], "not allowed"),
+        ]:
+            with self.assertRaises(subprocess.CalledProcessError) as cm:
+                self.profile(rows, *args)
+            self.assertIn(message, cm.exception.output)
+
     def test_joint_disjoint(self):
         rows = [(1, 3, "left"), (3, 4, "leftAgain"), (5, 9, "right")]
         out = self.profile(rows, "--joint", "left", "right", "--window-ns", "0", "10000000")

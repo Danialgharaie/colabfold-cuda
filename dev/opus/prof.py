@@ -6,6 +6,7 @@
   dev/opus/prof.py /tmp/p.sqlite [N]             # top N kernels of the estimated last fold
   dev/opus/prof.py /tmp/p.sqlite --seq tok90K 30 # start, end and newly covered time (+us)
   dev/opus/prof.py /tmp/p.sqlite --joint A B     # coverage of two exact short names
+  dev/opus/prof.py /tmp/p.sqlite --last-from targetFeatK  # start at the last feature launch
   dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
 
 The last fold is estimated from the largest gap in recorded kernel coverage (latest
@@ -18,6 +19,12 @@ window before estimating gaps. Every selected kernel must have a name in
 StringIds. All streams are pooled in start order (longest
 first on ties). This excludes idle gaps and cannot establish a critical path
 or predict the savings from removing a kernel.
+
+--last-from replaces gap selection in all three views. Choose an exact short
+name that runs once at the start of each prediction. Keep every launch starting
+at or after the final marker, including ties. Earlier launches that overlap the
+marker are excluded. Use --window-ns to clip those launches to a time range.
+Source and name checks still apply to the whole trace with --last-from.
 
 --joint uses the same fold or window as the top table. Verify the reported
 launch counts or pass --window-ns when comparing calls. Span runs from the
@@ -42,13 +49,14 @@ def coverage(rows):
         end = max(end, stop)
 
 
-def read_intervals(cursor, sources, estimate, *, top_window):
-    # A new largest gap supersedes every earlier candidate. Validate even discarded rows.
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None):
+    # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     first = None
     if top_window:
         agg, cnt = collections.Counter(), collections.Counter()
     gap = 0
+    markers = 0
     missing = False
     deferred = None
     bad_source = len(sources)
@@ -64,12 +72,21 @@ def read_intervals(cursor, sources, estimate, *, top_window):
                     bad_source = i
                     break
         missing = missing or row[2] is None
-        if estimate:
+        if select_fold:
             # Only discard intervals already known to have valid durations.
             # On malformed times, retain the suffix and finish decoding first.
             try:
                 if stop < start:
-                    estimate = False
+                    select_fold = False
+                elif last_from is not None:
+                    if row[2] == last_from:
+                        markers += 1
+                        # Longer launches starting at the same instant sort first.
+                        if rows and rows[0][0] != start:
+                            keep = len(rows)
+                            while keep and rows[keep - 1][0] == start:
+                                keep -= 1
+                            del rows[:keep]
                 else:
                     distance = start - end
                     if distance > 0 and distance >= gap:
@@ -79,7 +96,7 @@ def read_intervals(cursor, sources, estimate, *, top_window):
                         end = stop
             except TypeError as exc:
                 deferred = exc
-                estimate = False
+                select_fold = False
         elif top_window:
             # No gap can discard a window prefix. Keep the suffix on malformed
             # times so decoding and source/name checks still take precedence.
@@ -101,11 +118,13 @@ def read_intervals(cursor, sources, estimate, *, top_window):
             sys.exit(f"expected one non-null {key} in selected kernel intervals")
     if missing:
         sys.exit("kernel shortName missing from StringIds in selected intervals")
-    if not estimate and any(r[1] < r[0] for r in rows):
+    if not select_fold and any(r[1] < r[0] for r in rows):
         sys.exit("kernel end precedes start")
     if deferred is not None:
         raise deferred
-    return rows, gap, (first_start, end, agg, cnt) if top_window else None
+    if last_from is not None and not markers:
+        sys.exit("no kernel named " + last_from)
+    return rows, gap, markers, (first_start, end, agg, cnt) if top_window else None
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -114,8 +133,10 @@ parser.add_argument("top", type=int, nargs="?", default=30)
 view = parser.add_mutually_exclusive_group()
 view.add_argument("--seq", nargs="+", metavar="NAME", help="show a sequence around NAME (optional count after NAME)")
 view.add_argument("--joint", nargs=2, metavar=("A", "B"), help="report overlap and union of A and B in ns")
-parser.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
-                    help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
+selection = parser.add_mutually_exclusive_group()
+selection.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
+                       help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
+selection.add_argument("--last-from", metavar="NAME", help="start at the final launch of this exact short name")
 args = parser.parse_args()
 if args.top < 1:
     parser.error("expected a positive kernel count")
@@ -136,8 +157,10 @@ ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
 try:
-    rows, gap, totals = read_intervals(cursor, sources, not args.seq and not args.window_ns,
-                                      top_window=bool(args.window_ns) and not (args.seq or args.joint))
+    select_fold = args.last_from is not None or not (args.seq or args.window_ns)
+    rows, gap, markers, totals = read_intervals(
+        cursor, sources, select_fold, last_from=args.last_from,
+        top_window=bool(args.window_ns) and not (args.seq or args.joint))
 finally:
     db.close()
 if args.seq:
@@ -162,6 +185,8 @@ if args.seq:
 fold = rows
 if args.window_ns:
     label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
+elif args.last_from is not None:
+    label, reason = "last fold", f"last of {markers} {args.last_from!r} launches at {fold[0][0]} ns"
 else:
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
 if totals is None:

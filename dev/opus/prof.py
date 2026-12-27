@@ -86,15 +86,16 @@ class JointCoverage:
         return [sum(tail, prefix) for tail, prefix in zip(self.tail, self.prefix)]
 
 
-def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None, auto_top=False):
+def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, joint=None):
     # Each new marker or largest gap replaces the candidate. Validate even discarded rows.
     rows = []
     first = None
+    automatic = select_fold and last_from is None
     if top_window:
         agg, cnt = collections.Counter(), {}
-    elif auto_top:
+    elif automatic:
         starts, stops, names = [], [], []
-        pending = None
+    pending = covered_end = None
 
     def add(r):
         nonlocal end
@@ -154,34 +155,42 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                 elif stop > start:
                     # Only covered intervals bound an idle gap. Still validate
                     # and retain zero-duration launches in the selected suffix.
-                    if end is None:
-                        end = start
-                    distance = start - end
+                    if covered_end is None:
+                        covered_end = start
+                    distance = start - covered_end
                     if distance > 0 and distance >= gap:
                         gap = distance
-                        if auto_top:
-                            pending = None
-                            if names:
-                                starts.clear()
-                                stops.clear()
-                                names.clear()
+                        pending = None
+                        if joint:
+                            # Empty launches can extend the span, but only
+                            # covered_end participates in the gap decision.
+                            first_start, end = start, stop
+                            if cnt:
+                                agg.clear()
+                                cnt.clear()
+                                joint.clear()
+                        elif names:
+                            starts.clear()
+                            stops.clear()
+                            names.clear()
+                    if stop > covered_end:
+                        covered_end = stop
+                if automatic and select_fold:
+                    # Delay one row so successive gaps can replace a singleton
+                    # without filling and clearing the buffers or counters.
+                    if pending is not None:
+                        if joint:
+                            add(pending)
                         else:
-                            rows.clear()
-                    if stop > end:
-                        end = stop
+                            starts.append(pending[0])
+                            stops.append(pending[1])
+                            names.append(pending[2])
+                    pending = row
+                    continue
             except TypeError as exc:
                 deferred = exc
                 select_fold = False
                 top_window = False
-            if auto_top and select_fold:
-                # Delay one row so successive gaps can replace a singleton
-                # without allocating and clearing three list buffers each time.
-                if pending is not None:
-                    starts.append(pending[0])
-                    stops.append(pending[1])
-                    names.append(pending[2])
-                pending = row
-                continue
         elif top_window:
             # No gap can discard a window prefix. Keep the suffix on malformed
             # times so decoding and source/name checks still take precedence.
@@ -205,7 +214,9 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         raise deferred
     if last_from is not None and not markers:
         sys.exit("no kernel named " + last_from)
-    if auto_top:
+    if automatic and joint:
+        add(pending)
+    elif automatic:
         starts.append(pending[0])
         stops.append(pending[1])
         names.append(pending[2])
@@ -251,14 +262,13 @@ sources = [key for key in ("deviceId", "globalPid") if key.lower() in columns]
 ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
-top_window = not args.seq and (args.window_ns is not None or args.last_from is not None)
-joint = JointCoverage(*args.joint) if args.joint and top_window else None
+joint = JointCoverage(*args.joint) if args.joint else None
+top_window = not args.seq and (args.window_ns is not None or args.last_from is not None or joint is not None)
 try:
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     rows, gap, markers, totals = read_intervals(
         cursor, sources, select_fold, last_from=args.last_from,
-        top_window=top_window, joint=joint,
-        auto_top=select_fold and args.last_from is None and not args.joint)
+        top_window=top_window, joint=joint)
 finally:
     db.close()
 if args.seq:
@@ -280,23 +290,13 @@ if args.seq:
         print("%9.1f %9.1f +%6.1f  %-34s %s" % (
             (r[0] - t0) / 1e3, (r[1] - t0) / 1e3, added / 1e3, r[2], r[3:6]))
     sys.exit()
-fold = rows
 if args.window_ns:
     label, reason = "window", "clipped to %d..%d ns" % (lo, hi)
 elif args.last_from is not None:
     label, reason = "last fold", f"last of {markers} {args.last_from!r} launches at {totals[0]} ns"
 else:
     label, reason = "last fold", "estimated after largest gap" if gap else "no gap, whole trace"
-if totals is None:
-    agg = collections.Counter(); cnt = collections.Counter()
-    # Sum and rank in integer ns so reversing equal work cannot change rounding or ties.
-    for row in fold:
-        nm = row[2]
-        agg[nm] += row[1] - row[0]
-        cnt[nm] += 1
-    start, end = fold[0][0], max(r[1] for r in fold)
-else:
-    start, end, agg, cnt = totals
+start, end, agg, cnt = totals
 if args.joint:
     a, b = args.joint
     if a == b:
@@ -308,33 +308,7 @@ if args.joint:
 
 print("%s: span %.1f ms, kernel sum %.1f ms (%s)" % (label, (end - start) / 1e6, sum(agg.values()) / 1e6, reason))
 if args.joint:
-    def integer_coverage():
-        groups = {a: (0, 2), b: (1, 2)}
-        totals, ends = [0] * 3, [None] * 3
-        for row in fold:
-            slots = groups.get(row[2])
-            if slots is None:
-                continue
-            lo, hi = row[0], row[1]
-            for i in slots:
-                edge = ends[i]
-                if edge is None or hi > edge:
-                    totals[i] += hi - (edge if edge is not None and edge > lo else lo)
-                    ends[i] = hi
-        return totals
-
-    # A REAL endpoint puts a float in its name's aggregate. Retain sum()
-    # in that case to preserve Python's floating-point summation behavior.
-    if joint:
-        left, right, both = joint.totals()
-    elif isinstance(agg[a], int) and isinstance(agg[b], int):
-        left, right, both = integer_coverage()
-    else:
-        def covered(*names):
-            selected = [r for r in fold if r[2] in names]
-            return sum(added for _, _, added in coverage(selected))
-
-        left, right, both = covered(a), covered(b), covered(a, b)
+    left, right, both = joint.totals()
     print(f"joint ns: A={left} B={right} overlap={left + right - both} union={both}")
     sys.exit()
 for nm, v in agg.most_common(args.top):

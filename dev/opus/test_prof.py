@@ -145,6 +145,29 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("kernel range [22000000, 25000000) ns, A='A' x 1, B='B' x 1", out)
         self.assertIn("overlap=1000000 union=3000000", out)
 
+    def test_joint_latest_equal_gap_resets_real_prefix(self):
+        # Discard an overlapping REAL pair, then two consecutive singletons.
+        # The point at 31 doesn't split the final gap and the one at 60
+        # extends the selected span without adding coverage.
+        rows = [(0, 1.5, "A"), (1, 2, "B"), (12, 13, "A"), (23, 24, "B"),
+                (31, 31, "A"), (34, 38, "A"), (35, 39, "B"), (36, 42, "other"),
+                (41, 43, "A"), (60, 60, "B")]
+        header, totals = self.profile(rows, "--joint", "A", "B").splitlines()
+        self.assertIn("span 26.0 ms, kernel sum 16.0 ms", header)
+        self.assertIn("kernel range [34000000, 60000000) ns, A='A' x 2, B='B' x 2", header)
+        self.assertEqual(totals, "joint ns: A=6000000 B=4000000 overlap=3000000 union=7000000")
+
+    def test_joint_final_group_singleton(self):
+        with self.assertRaises(subprocess.CalledProcessError) as err:
+            self.profile([(0, 1, "A"), (0, 2, "B"), (12, 13, "B")], "--joint", "B", "A")
+        self.assertEqual(err.exception.output.strip(), "no kernel named A in last fold")
+
+    def test_joint_checks_sources_before_malformed_point(self):
+        rows = [(0, 2, "A"), ("t", "t", "A"), ("t", "t", "B")]
+        with self.assertRaises(subprocess.CalledProcessError) as err:
+            self.profile(rows, "--joint", "A", "B", processes=[1, 1, 2], ns_per_unit=1)
+        self.assertEqual(err.exception.output.strip(), "expected one non-null globalPid in selected kernel intervals")
+
     def test_last_from(self):
         # The largest idle gap is before the cold call. A crossing launch
         # belongs to that call, but both launches tied with the marker count.

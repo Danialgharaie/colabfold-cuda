@@ -72,6 +72,25 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual([(r.split()[-1], int(r.split()[2])) for r in table],
                          [("B", 2), ("A", 1), ("point", 1)])
 
+    def test_top_singleton_after_multiple_resets(self):
+        rows = [(0, 2, "A"), (1, 2, "B"), (8, 10, "A"), (9, 9, "point"),
+                (16, 17, "A"), (23, 26, "B")]
+        header, row = self.profile(rows).splitlines()
+        self.assertIn("span 3.0 ms, kernel sum 3.0 ms", header)
+        self.assertEqual(row.split(), ["3.0", "ms", "1", "3000.00", "us", "B"])
+
+    def test_top_points_only(self):
+        header, *table = self.profile([(2, 2, "B"), (5, 5, "A"), (9, 9, "B")]).splitlines()
+        self.assertIn("span 7.0 ms, kernel sum 0.0 ms (no gap, whole trace)", header)
+        self.assertEqual([(row.split()[-1], row.split()[2]) for row in table],
+                         [("B", "2"), ("A", "1")])
+
+    def test_top_points_delay_arithmetic_until_gap_checks(self):
+        rows = [("a", "a", "A"), ("b", "b", "B"), (b"x", b"y", "C")]
+        with self.assertRaises(subprocess.CalledProcessError) as cm:
+            self.profile(rows, ns_per_unit=1)
+        self.assertIn("unsupported operand type(s) for -: 'bytes' and 'bytes'", cm.exception.output)
+
     def test_gap_precision(self):
         # INTEGER can compare greater than REAL while their difference rounds to zero.
         n = 1 << 53

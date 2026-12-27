@@ -99,9 +99,7 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
     automatic = select_fold and last_from is None
     if top_window:
         agg, cnt = collections.Counter(), {}
-    elif automatic:
-        starts, stops, names = [], [], []
-    pending = covered_end = None
+    pending = covered_end = bad_point = None
 
     def add(r):
         nonlocal end
@@ -167,30 +165,26 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
                     if distance > 0 and distance >= gap:
                         gap = distance
                         pending = None
-                        if joint:
-                            # Empty launches can extend the span, but only
-                            # covered_end participates in the gap decision.
-                            first_start, end = start, stop
-                            if cnt:
-                                agg.clear()
-                                cnt.clear()
+                        # Empty launches can extend the span, but only
+                        # covered_end participates in the gap decision.
+                        first_start, end = start, stop
+                        if cnt:
+                            agg.clear()
+                            cnt.clear()
+                            if joint:
                                 joint.clear()
-                        elif names:
-                            starts.clear()
-                            stops.clear()
-                            names.clear()
                     if stop > covered_end:
                         covered_end = stop
+                elif not joint and not isinstance(start, (int, float)):
+                    # Equal text/blob endpoints pass the gap checks, but cannot
+                    # be subtracted. As before, validate later gaps first.
+                    bad_point = bad_point or row
+                    continue
                 if automatic and select_fold:
                     # Delay one row so successive gaps can replace a singleton
-                    # without filling and clearing the buffers or counters.
+                    # without filling and clearing the counters.
                     if pending is not None:
-                        if joint:
-                            add(pending)
-                        else:
-                            starts.append(pending[0])
-                            stops.append(pending[1])
-                            names.append(pending[2])
+                        add(pending)
                     pending = row
                     continue
             except TypeError as exc:
@@ -228,18 +222,8 @@ def read_intervals(cursor, sources, select_fold, *, top_window, last_from=None, 
         raise deferred
     if last_from is not None and not markers:
         sys.exit("no kernel named " + last_from)
-    if automatic and joint:
-        add(pending)
-    elif automatic:
-        starts.append(pending[0])
-        stops.append(pending[1])
-        names.append(pending[2])
-        # Only the surviving suffix needs counts. Empty launches can still
-        # extend its span beyond the end of positive-duration coverage.
-        agg = collections.Counter()
-        for nm, lo, hi in zip(names, starts, stops):
-            agg[nm] = agg.get(nm, 0) + (hi - lo)
-        return rows, gap, markers, (starts[0], max(stops), agg, collections.Counter(names))
+    if automatic:
+        add(bad_point or pending)
     if top_window and last_from is not None:
         for tied in rows:
             add(tied)
@@ -277,7 +261,7 @@ ids = "".join(",k." + key for key in sources)
 cursor = db.execute("select " + times + ", s.value,k.gridX,k.gridY,k.gridZ" + ids + query +
                     "order by 1, 2 desc,k.shortName,k.gridX,k.gridY,k.gridZ", limits)
 joint = JointCoverage(*args.joint) if args.joint else None
-top_window = not args.seq and (args.window_ns is not None or args.last_from is not None or joint is not None)
+top_window = not args.seq
 try:
     select_fold = args.last_from is not None or not (args.seq or args.window_ns)
     rows, gap, markers, totals = read_intervals(

@@ -8,6 +8,7 @@
   dev/opus/prof.py /tmp/p.sqlite --joint A B     # coverage of two exact short names
   dev/opus/prof.py /tmp/p.sqlite --last-from targetFeatK  # start at the last feature launch
   dev/opus/prof.py /tmp/p.sqlite --window-ns START END  # use known trace timestamps instead
+  dev/opus/prof.py /tmp/p.sqlite --check-order   # audit the raw launch order before reading --seq
 
 The last fold is estimated from the largest gap in recorded kernel coverage (latest
 on ties, whole trace if none). Zero-duration launches count in the selected rows
@@ -33,12 +34,64 @@ first clipped start to the last clipped end, including any gaps between them.
 Each value counts a nanosecond at most once, even with simultaneous launches
 of the same name. All shapes and template variants sharing a short name are pooled.
 Overlap in a trace does not imply simultaneous residency on one SM.
+
+--check-order scans the whole export by process (when available), device,
+context and stream. It reports runs of at least 13 launches with increasing
+start times where both nonzero graphNodeId and gridId decrease by one per
+launch. WARP observed this pattern alongside apparently reversed sequences
+in conditional CUDA graphs. Treat it as a warning about interpreting --seq.
+It neither identifies the cause nor changes the recorded order or timings.
 """
 import argparse
 import collections
+import itertools
 import sqlite3
 import sys
 from pathlib import Path
+
+
+def check_order(db, columns):
+    keys = ["deviceId", "contextId", "streamId"]
+    if "globalpid" in columns:
+        keys.insert(0, "globalPid")
+    fields = keys + ["start", "end", "graphNodeId", "gridId"]
+    missing = [name for name in fields if name.lower() not in columns]
+    if missing:
+        sys.exit("cannot check launch order, missing " + ", ".join(missing))
+    sql = ("select " + ", ".join(fields) + " from CUPTI_ACTIVITY_KIND_KERNEL "
+           "order by " + ", ".join(keys + ["start", "end"]))
+    runs = flagged = 0
+    streams = itertools.groupby(db.execute(sql), key=lambda row: row[:-4])
+    stream_count = 0
+    for stream_count, (stream, rows) in enumerate(streams, 1):
+        label = " ".join(f"{key}={value}" for key, value in zip(keys, stream))
+        for lo, hi, length in descending_runs(rows):
+            runs += 1
+            flagged += length
+            print(f"warning: descending graphNodeId and gridId, {label}, [{lo}, {hi}) ns, {length} launches")
+    if not stream_count:
+        sys.exit("no kernel intervals found")
+    print(f"order check: {runs} {'run' if runs == 1 else 'runs'}, {flagged} flagged launches")
+
+
+def descending_runs(rows):
+    # Keep broken chains in the scan. Filtering out zero or missing IDs
+    # in SQL could connect unrelated launches across a non-graph kernel.
+    count = 0
+    for row in rows:
+        start, end, node, grid = row[-4:]
+        valid = all(isinstance(x, int) for x in row) and end >= start and node != 0 and grid != 0
+        if count and valid and start > prev and node == prev_node - 1 and grid == prev_grid - 1:
+            count += 1
+            hi = max(hi, end)
+        else:
+            if count >= 13:
+                yield lo, hi, count
+            count = int(valid)
+            lo, hi = start, end
+        prev, prev_node, prev_grid = start, node, grid
+    if count >= 13:
+        yield lo, hi, count
 
 
 def coverage(rows, first, prefix_end=None):
@@ -268,6 +321,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("trace", type=Path)
 parser.add_argument("top", type=int, nargs="?", default=30)
 view = parser.add_mutually_exclusive_group()
+view.add_argument("--check-order", action="store_true", help="warn about descending graph and grid IDs in the full trace")
 view.add_argument("--seq", nargs="+", metavar="NAME", help="show a sequence around NAME (optional count after NAME)")
 view.add_argument("--joint", nargs=2, metavar=("A", "B"), help="report overlap and union of A and B in ns")
 selection = parser.add_mutually_exclusive_group()
@@ -275,6 +329,8 @@ selection.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"
                        help="clip intervals to [START, END) in trace nanoseconds and skip gap selection")
 selection.add_argument("--last-from", metavar="NAME", help="start at the final launch of this exact short name")
 args = parser.parse_args()
+if args.check_order and (args.window_ns or args.last_from):
+    parser.error("--check-order uses the whole trace")
 if args.top < 1:
     parser.error("expected a positive kernel count")
 query = " from CUPTI_ACTIVITY_KIND_KERNEL k left join StringIds s on k.shortName=s.id "
@@ -306,6 +362,9 @@ if args.seq:
         except ValueError as exc:
             count_error = exc  # Validate the trace before reporting an invalid count.
 try:
+    if args.check_order:
+        check_order(db, columns)
+        sys.exit()
     if n and args.last_from is None:
         # Count and display from one snapshot. The marker view selects its
         # suffix during the ordered scan, so it keeps its existing path.

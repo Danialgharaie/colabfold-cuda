@@ -8,7 +8,75 @@ import unittest
 from pathlib import Path
 
 
+class OrderTest(unittest.TestCase):
+    def audit(self, rows, *args, pid=True):
+        # An order check only needs raw kernel metadata.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.sqlite"
+            db = sqlite3.connect(path)
+            keys = "deviceId,contextId,streamId,start,end,graphNodeId,gridId"
+            if pid:
+                keys = "globalPid," + keys
+            db.execute(f"create table CUPTI_ACTIVITY_KIND_KERNEL({keys})")
+            values = ",".join("?" for _ in keys.split(","))
+            db.executemany(f"insert into CUPTI_ACTIVITY_KIND_KERNEL values ({values})",
+                           [r if pid else r[1:] for r in rows])
+            db.commit()
+            db.close()
+            script = Path(__file__).with_name("prof.py")
+            return subprocess.check_output([sys.executable, "-B", script, path, "--check-order", *args],
+                                           stderr=subprocess.STDOUT, text=True)
+
+    @staticmethod
+    def run_rows(n):
+        return [(7, 0, 1, 2, i * 10, i * 10 + 3, 100 - i, 200 - i) for i in range(n)]
+
+    def test_threshold_and_overlapping_end(self):
+        rows = self.run_rows(13)
+        self.assertNotIn("warning", self.audit(rows[:-1]))
+        rows[1] = (*rows[1][:5], 500, *rows[1][6:])
+        out = self.audit(rows[::-1], pid=False)
+        self.assertIn("deviceId=0 contextId=1 streamId=2, [0, 500) ns, 13 launches", out)
+        self.assertIn("1 run, 13 flagged launches", out)
+
+    def test_streams_and_processes(self):
+        rows = self.run_rows(15)
+        other = [(7, 0, 1, 3, *row[4:]) for row in rows]
+        out = self.audit(rows + other)
+        self.assertIn("2 runs, 30 flagged launches", out)
+        for col in range(4):
+            broken = [list(row) for row in rows]
+            broken[7][col] += 1
+            self.assertNotIn("warning", self.audit(broken))
+
+    def test_breaks_and_restarts(self):
+        rows = self.run_rows(27)
+        for col, value in ((6, 0), (7, None), (6, 501), (7, 502)):
+            broken = [list(row) for row in rows]
+            broken[13][col] = value
+            out = self.audit(broken)
+            self.assertIn("2 runs, 26 flagged launches", out)
+        tied = [list(row) for row in rows]
+        tied[13][4] = tied[12][4]
+        self.assertIn("2 runs, 27 flagged launches", self.audit(tied))
+        # A missing ID between otherwise consecutive rows must break the run.
+        self.assertNotIn("warning", self.audit(rows[:18] + [(7, 0, 1, 2, 75, 76, 0, 0)]))
+
+    def test_empty_and_conflicting_options(self):
+        with self.assertRaises(subprocess.CalledProcessError) as exc:
+            self.audit([])
+        self.assertIn("no kernel intervals found", exc.exception.output)
+        for args in (("--window-ns", "0", "5"), ("--last-from", "A"), ("--seq", "A")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.audit(self.run_rows(13), *args)
+
+
 class ProfileTest(unittest.TestCase):
+    def test_order_check_missing_ids(self):
+        with self.assertRaises(subprocess.CalledProcessError) as exc:
+            self.profile([(0, 1, "A")], "--check-order")
+        self.assertIn("missing deviceId, contextId, streamId, graphNodeId, gridId", exc.exception.output)
+
     def profile(self, intervals, *args, devices=None, processes=None, ns_per_unit=1000000, nocase=False):
         script = Path(__file__).with_name("prof.py")
         with tempfile.TemporaryDirectory() as tmp:

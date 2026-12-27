@@ -1,11 +1,12 @@
 """Exercise family export, import and reassignment on synthetic split records with c++filt."""
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 exporter = runpy.run_path(str(Path(__file__).with_name("export-family.py")))
 split = exporter["split"]
@@ -24,6 +25,44 @@ class Families(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.hints = self.root / "hints.json"
+
+    def test_frontend_waits_for_first_registration(self):
+        # Each prefix survives more than four unchanged size polls. The writer
+        # stays alive after the complete entry, as when the tail is buffered.
+        front = split["frontend"]
+        key = "_Z4demoILi0EEvi"
+        source = self.root / "complete"
+        registrations(source, [key])
+        text = source.read_text()
+        stub = self.root / "fe" / "af3.cudafe1.stub.c"
+        proc = Mock()
+        proc.poll.return_value = None
+
+        def wait(timeout):
+            poll = proc.wait.call_count
+            if poll == 1:
+                stub.with_name("af3.cudafe1.gpu").write_text("device")
+                stub.write_text(text.partition("__cudaRegisterEntry(")[0])
+            elif poll == 8:
+                stub.write_text(text.rstrip()[:-1])
+            elif poll == 15:
+                stub.write_text(text)
+            self.assertLess(poll, 25)
+
+        proc.wait.side_effect = wait
+        with patch.dict(front.__globals__, compiler=lambda *args: nullcontext(proc)):
+            front(self.root, [], self.root)
+        self.assertEqual((self.root / "stub.c").read_text(), text)
+
+    def test_frontend_rejects_truncated_output_on_exit(self):
+        front = split["frontend"]
+        stub = self.root / "fe" / "af3.cudafe1.stub.c"
+        proc = Mock()
+        proc.poll.side_effect = [None, 0, 0]
+        proc.wait.side_effect = lambda timeout: stub.write_text("__cudaRegisterEntry(")
+        with patch.dict(front.__globals__, compiler=lambda *args: nullcontext(proc)):
+            with self.assertRaisesRegex(ValueError, "Unsupported registration list"):
+                front(self.root, [], self.root)
 
     def test_buffered_launch_forms(self):
         # The second registration is still buffered. Recover it from the first wrapper.

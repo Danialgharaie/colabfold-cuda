@@ -297,8 +297,13 @@ def frontend(work, flags, folder):
                 sizes = (stub.stat().st_size, gpu.stat().st_size)
                 same = same + 1 if sizes == prev and min(sizes) > 0 else 0
                 prev = sizes
-                if same >= 4:
-                    break
+                if same == 4:
+                    # Both files can pause while cicc is still writing launch wrappers.
+                    # Buffered-tail recovery needs at least one complete registration.
+                    data = stub.read_bytes()
+                    first = data.find(b"__cudaRegisterEntry(")
+                    if first >= 0 and data.find(b";", first) >= 0:
+                        break
             try:
                 proc.wait(timeout=1)
             except sp.TimeoutExpired:

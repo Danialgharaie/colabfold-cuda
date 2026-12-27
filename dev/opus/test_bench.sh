@@ -11,7 +11,23 @@ cat > "$tmp/producer" <<'SH'
 #!/bin/bash
 set -eu
 batch=${!#}
-test -s "${batch#--batch=}"
+# Check the words that the batch reader would see, not just the filename
+# passed to --batch. It joins quoted spans without interpreting backslashes.
+python3 -I - "${batch#--batch=}" <<'PY'
+from pathlib import Path
+import shlex
+import sys
+
+batch = Path(sys.argv[1])
+rows = batch.read_text().splitlines()
+assert len(rows) == 2
+for i, line in enumerate(rows, 1):
+    words = shlex.shlex(line, posix=True)
+    words.whitespace_split = True
+    words.commenters = words.escape = ""
+    fields = list(words)
+    assert fields == [str(batch.parent / f"f{i}.pdb"), "dummy"], fields
+PY
 cat
 exit "$status"
 SH
@@ -36,4 +52,9 @@ check 0 1 'Error: no space left'
 check 28 28 "$row"
 check 37 37 ''
 check 19 19 "$row$row"
+export TMPDIR="$tmp/"$'spaces\tand\'both"quotes\\here'
+check 0 0 "$row$row"
+mv "$tmp/producer" "$tmp/test producer"
+export AF3BIN='./test producer'
+check 0 0 "$row$row"
 echo "PASS test_bench"

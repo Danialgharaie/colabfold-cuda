@@ -1353,8 +1353,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // Multi-phase joined WHILE graph for ToMA (explicit tomaActive per phase, zero mid-run stall):
       // Splits [2..steps] at the sorted union of active boundaries {tomaCut, trimCut, cutStep} so
       // nondefault AF3_TOMA_SIGMA values overlapping DIFF_LATE_1A or trimCut match eager step-for-step.
-      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): Step 1 eager (toma=1), steps 2..12 head (toma=1, 1-step),
-      // joined outer graph: Phase 0 (13..36, 6x4-step bodies, toma=1) -> trailing unmerged phases (37..200, toma=0).
+      // Default AF3_TOMA_SIGMA=256 (tomaCut=37): step 1 eager, steps 2..36 in the one-step ToMA head,
+      // then the joined outer graph runs the unmerged phases (37..200).
       if (tomaReady && tomaCut > 1) {
         const int c0 = std::min(tomaCut, steps + 1);
         const int c2 = wantSplit ? cutStep : (steps + 1);
@@ -1390,11 +1390,14 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           const bool phFine = (c1 <= steps) ? (st >= c1) : (trimCut <= steps);
           if (ci == 0 && unroll > 1 && (en - st + 1) >= 3 * unroll) {
             const int spanLen = en - st + 1;
-            const int headN = spanLen % unroll + 2 * unroll;
+            // Finish a short ToMA prefix in the head while the host captures the unmerged phases.
+            // This saves one unrolled capture. Keep a nonempty tail and bound extra WHILE turns.
+            const bool finishToma = phToma && cuts[ci] == c0 && c0 <= steps && spanLen <= 36;
+            const int headN = finishToma ? spanLen : spanLen % unroll + 2 * unroll;
             lfmath::DIFF_LATE_1A = phLate; lfmath::DTRIM_LATE = phFine;
             headExec = buildLoop(st - 1 + headN, 1, phToma);
             CK(cudaGraphLaunch(headExec, STREAM));
-            ph.push_back({ en, unroll, phToma, phLate, phFine });
+            if (!finishToma) ph.push_back({ en, unroll, phToma, phLate, phFine });
           } else {
             pushSpan(st, en, phToma, phLate, phFine);
           }

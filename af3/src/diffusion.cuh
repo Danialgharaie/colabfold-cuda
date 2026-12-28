@@ -3104,8 +3104,9 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
                     static const int gaaBcastEnv = getenv("AF3_GAA_BCAST") ? atoi(getenv("AF3_GAA_BCAST")) : -1;
                     const int smC = tri90::smCount();
                     const int gRowsC16 = (int)(((size_t)5 * period + 15) & ~(size_t)15);
+                    // On 132 SMs, 333 tokens start the 14th 128-row tile across five samples.
                     const bool gaaBcast8 = DT_ACT_F16 && gaaR72 && (gaaBcastEnv >= 0 ? (gaaBcastEnv != 0)
-                        : (period >= (smC == 132 ? 352 : 384) && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
+                        : (period >= (smC == 132 ? 333 : 384) && period <= 409 && ((gRowsC16 + 127) / 128) * 8 <= smC));
                     static const int gaaShCond8Env = getenv("AF3_GAA_SHCOND") ? atoi(getenv("AF3_GAA_SHCOND")) : -1;
                     const bool gaaShCond8 = DT_ACT_F16 && gaaR72 && (gaaShCond8Env >= 0 ? (gaaShCond8Env > 0)
                         : (period > 5 * smC && period <= 8 * smC));
